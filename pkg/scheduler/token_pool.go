@@ -188,6 +188,7 @@ func (bq *InMemoryBuildQueue) RegisterTokenPool(instanceNamePrefix digest.Instan
 	p.inUseGauge.Set(0)
 	p.blockedTasksGauge.Set(0)
 	bq.tokenPools[key] = p
+	bq.logTokenPool(p)
 	return nil
 }
 
@@ -479,6 +480,7 @@ func (t *task) park(bq *InMemoryBuildQueue, p *tokenPool) {
 		}
 	}
 	p.insertBlockedTask(t)
+	bq.logTaskParked(t)
 }
 
 // unpark removes a parked task from its pool's FIFO. The caller has
