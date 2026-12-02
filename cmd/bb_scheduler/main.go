@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/url"
 	"os"
+	"os/signal"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
@@ -36,6 +38,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// Task log lines buffered for standard output. When the buffer is
+// full, new lines are dropped.
+const taskLogBufferedLines = 65536
 
 func main() {
 	program.RunMain(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
@@ -134,6 +140,20 @@ func main() {
 			}
 			tokenPoolStartupGracePeriod = d.AsDuration()
 		}
+		var taskLog func(line *scheduler.TaskLogLine)
+		if configuration.EnableTaskLog {
+			// Go kills a process that writes to a broken pipe on stdout or stderr.
+			// With SIGPIPE ignored, the write returns an error instead.
+			signal.Ignore(syscall.SIGPIPE)
+			// stderr must not share a pipe, socket or terminal with stdout.
+			// If the log fills it, shutdown can hang until it is read.
+			taskLogWriter := scheduler.NewTaskLogWriter(os.Stdout, taskLogBufferedLines)
+			dependenciesGroup.Go(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
+				taskLogWriter.Run(ctx)
+				return nil
+			})
+			taskLog = taskLogWriter.Write
+		}
 
 		// Create in-memory build queue.
 		// TODO: Make timeouts configurable.
@@ -156,6 +176,7 @@ func main() {
 				WorkerTaskRetryCount:                9,
 				WorkerWithNoSynchronizationsTimeout: time.Minute,
 				TokenPoolStartupGracePeriod:         tokenPoolStartupGracePeriod,
+				TaskLog:                             taskLog,
 			},
 			int(configuration.MaximumMessageSizeBytes),
 			actionRouter,
