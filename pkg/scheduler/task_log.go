@@ -12,9 +12,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// The instance name, target ID, tool invocation ID, correlated
-// invocations ID, action mnemonic and status message are cut to this
-// many bytes before encoding. The platform and worker ID are not cut.
+// The instance name, target ID, tool invocation ID, correlated invocations
+// ID, action mnemonic and status message are cut to this many bytes before
+// encoding. The instance name prefix, platform and worker ID are not cut.
 const taskLogMaximumStringSizeBytes = 1024
 
 // How long shutdown waits for buffered lines to be written.
