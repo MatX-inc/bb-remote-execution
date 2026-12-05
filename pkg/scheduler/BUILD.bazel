@@ -4,6 +4,7 @@ go_library(
     name = "scheduler",
     srcs = [
         "in_memory_build_queue.go",
+        "task_log.go",
         "token_pool.go",
     ],
     importpath = "github.com/buildbarn/bb-remote-execution/pkg/scheduler",
@@ -45,6 +46,9 @@ go_test(
     name = "scheduler_test",
     srcs = [
         "in_memory_build_queue_test.go",
+        "task_log_check_test.go",
+        "task_log_test.go",
+        "task_log_writer_test.go",
         "token_invariants_test.go",
         "token_pool_test.go",
     ],
@@ -70,6 +74,7 @@ go_test(
         "@com_github_buildbarn_bb_storage//pkg/testutil",
         "@com_github_buildbarn_bb_storage//pkg/util",
         "@com_github_google_uuid//:uuid",
+        "@com_github_prometheus_client_golang//prometheus",
         "@com_github_stretchr_testify//require",
         "@com_google_cloud_go_longrunning//autogen/longrunningpb",
         "@org_golang_google_grpc//:grpc",

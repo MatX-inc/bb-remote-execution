@@ -185,6 +185,11 @@ message ApplicationConfiguration {
   //
   // Recommended value: 20s, or unset to disable.
   google.protobuf.Duration token_pool_startup_grace_period = 101;
+
+  // Write a line of JSON to standard output at each stage of a task.
+  // Standard error must not share a pipe, socket or terminal with
+  // it. pkg/scheduler/task_log.go documents the lines.
+  bool enable_task_log = 102;
 }
 
 message TokenPoolConfiguration {
