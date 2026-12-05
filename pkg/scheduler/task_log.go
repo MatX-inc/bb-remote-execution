@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	re_builder "github.com/buildbarn/bb-remote-execution/pkg/builder"
@@ -13,8 +14,8 @@ import (
 )
 
 // The instance name, target ID, tool invocation ID, correlated invocations
-// ID, action mnemonic and status message are cut to this many bytes before
-// encoding. The instance name prefix, platform and worker ID are not cut.
+// ID, action mnemonic and status message each take at most this many bytes
+// of a line. The instance name prefix, platform and worker ID are not cut.
 const taskLogMaximumStringSizeBytes = 1024
 
 // How long shutdown waits for buffered lines to be written.
@@ -111,11 +112,27 @@ var (
 	checkTaskLog       func(bq *InMemoryBuildQueue)
 )
 
+// truncateForTaskLog returns the longest prefix of s that encoding/json
+// writes in at most taskLogMaximumStringSizeBytes bytes between the quotes.
 func truncateForTaskLog(s string) string {
-	if len(s) > taskLogMaximumStringSizeBytes {
-		// Cloned, so that a buffered line does not keep the whole
-		// string alive.
-		return strings.Clone(s[:taskLogMaximumStringSizeBytes])
+	size := 0
+	for i := 0; i < len(s); {
+		r, width := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == '"', r == '\\', r == '\b', r == '\f', r == '\n', r == '\r', r == '\t':
+			size += 2
+		case r < ' ', r == '<', r == '>', r == '&', r == '\u2028', r == '\u2029', r == utf8.RuneError && width == 1:
+			// Written as \u and four digits.
+			size += 6
+		default:
+			size += width
+		}
+		if size > taskLogMaximumStringSizeBytes {
+			// Cloned, so that a buffered line does not keep the whole
+			// string alive.
+			return strings.Clone(s[:i])
+		}
+		i += width
 	}
 	return s
 }

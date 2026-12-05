@@ -168,7 +168,7 @@ func TestInMemoryBuildQueueTaskLogAbandonQueued(t *testing.T) {
 	env, recorder := newTaskLogTestEnv(t)
 	requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
 
-	// Strings chosen by the client are cut to 1024 bytes.
+	// A string chosen by the client takes at most 1024 bytes of a line.
 	ctxWithCancel, cancel := context.WithCancel(env.ctx)
 	stream := env.executeAs(ctxWithCancel, &executeOptions{
 		hash:          tokenActionHash(1),
@@ -195,7 +195,7 @@ func TestInMemoryBuildQueueTaskLogAbandonQueued(t *testing.T) {
 }
 
 // The instance name, the request metadata's four strings and the
-// status message are cut to 1024 bytes and escaped, so a quote or a
+// status message take at most 1024 bytes each and are escaped, so a quote or a
 // line break in one cannot split a line.
 func TestInMemoryBuildQueueTaskLogClientStrings(t *testing.T) {
 	var out bytes.Buffer
@@ -245,7 +245,8 @@ func TestInMemoryBuildQueueTaskLogClientStrings(t *testing.T) {
 		"mnemonic":      attached.ActionMnemonic,
 		"status":        finished.StatusMessage,
 	} {
-		require.Equal(t, sent(name)[:1024], logged)
+		// The quote, the backslash and the line break take two bytes each.
+		require.Equal(t, sent(name)[:1024-3], logged)
 	}
 }
 

@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -113,4 +115,28 @@ func TestTaskLogWriterLinesLost(t *testing.T) {
 		`{"seq":4,"boot":0,"t":"","ev":""}` + "\n",
 	}, out)
 	require.Equal(t, linesLost+3, getTaskLogLinesLost(t))
+}
+
+// A string is cut where one more character would take it past 1024
+// bytes of a line. encoding/json itself gives the sizes.
+func TestTruncateForTaskLog(t *testing.T) {
+	encodedSize := func(s string) int {
+		data, err := json.Marshal(s)
+		require.NoError(t, err)
+		return len(data) - len(`""`)
+	}
+	for _, unit := range []string{
+		"x", "\x7f", "\"", "\\", "\b", "\f", "\n", "\r", "\t", "\x00", "\x01", "\x1f", "<", ">", "&",
+		"\u00e9", "\u20ac", "\u2028", "\u2029", "\ufffd", "\U0001f600", "\xff", "\xe2\x82",
+	} {
+		for padding := 0; padding < 7; padding++ {
+			s := strings.Repeat("x", padding) + strings.Repeat(unit, 1100)
+			kept := truncateForTaskLog(s)
+			require.True(t, strings.HasPrefix(s, kept), "%q", unit)
+			require.LessOrEqual(t, encodedSize(kept), 1024, "%q", unit)
+			_, width := utf8.DecodeRuneInString(s[len(kept):])
+			require.Greater(t, encodedSize(s[:len(kept)+width]), 1024, "%q", unit)
+			require.Equal(t, kept, truncateForTaskLog(kept), "%q", unit)
+		}
+	}
 }
