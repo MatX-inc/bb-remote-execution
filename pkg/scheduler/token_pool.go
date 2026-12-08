@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"sort"
@@ -10,13 +11,16 @@ import (
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-remote-execution/pkg/proto/buildqueuestate"
+	"github.com/buildbarn/bb-storage/pkg/auth"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	"github.com/buildbarn/bb-storage/pkg/util"
 	"github.com/prometheus/client_golang/prometheus"
 
 	status_pb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // tokenPropertyPrefix is the prefix of the platform properties through
@@ -29,7 +33,7 @@ var (
 			Namespace: "buildbarn",
 			Subsystem: "builder",
 			Name:      "in_memory_build_queue_token_pool_capacity",
-			Help:      "Configured number of tokens in a token pool.",
+			Help:      "Current number of tokens in a token pool, as configured or last set through SetTokenPoolCapacity().",
 		},
 		[]string{"instance_name_prefix", "token"},
 	)
@@ -74,8 +78,14 @@ type tokenPoolKey struct {
 // tokenPool is a counting semaphore over which tasks are scheduled,
 // modelling shared external capacity such as floating license seats.
 type tokenPool struct {
-	key      tokenPoolKey
-	capacity uint32
+	key tokenPoolKey
+	// capacity bounds which tasks may take tokens. It starts at
+	// configuredCapacity and may be changed at runtime through
+	// SetTokenPoolCapacity(). inUse may exceed it after it is
+	// lowered; tasks are never preempted, so no task takes tokens
+	// until enough are released.
+	capacity           uint32
+	configuredCapacity uint32
 
 	// Invariant: inUse equals the sum of the amounts over all tasks
 	// that require this pool and have a current worker. It is only
@@ -178,17 +188,62 @@ func (bq *InMemoryBuildQueue) RegisterTokenPool(instanceNamePrefix digest.Instan
 	}
 	labels := []string{instanceNamePrefix.String(), name}
 	p := &tokenPool{
-		key:               key,
-		capacity:          capacity,
-		capacityGauge:     inMemoryBuildQueueTokenPoolCapacity.WithLabelValues(labels...),
-		inUseGauge:        inMemoryBuildQueueTokenPoolInUse.WithLabelValues(labels...),
-		blockedTasksGauge: inMemoryBuildQueueTokenPoolBlockedTasks.WithLabelValues(labels...),
+		key:                key,
+		capacity:           capacity,
+		configuredCapacity: capacity,
+		capacityGauge:      inMemoryBuildQueueTokenPoolCapacity.WithLabelValues(labels...),
+		inUseGauge:         inMemoryBuildQueueTokenPoolInUse.WithLabelValues(labels...),
+		blockedTasksGauge:  inMemoryBuildQueueTokenPoolBlockedTasks.WithLabelValues(labels...),
 	}
 	p.capacityGauge.Set(float64(capacity))
 	p.inUseGauge.Set(0)
 	p.blockedTasksGauge.Set(0)
 	bq.tokenPools[key] = p
 	return nil
+}
+
+// SetTokenPoolCapacity changes the capacity of an existing token pool
+// without restarting the scheduler. Pools cannot be created or removed
+// this way. The change is not persisted: a restarted scheduler uses
+// the configured capacity again.
+func (bq *InMemoryBuildQueue) SetTokenPoolCapacity(ctx context.Context, request *buildqueuestate.SetTokenPoolCapacityRequest) (*emptypb.Empty, error) {
+	instanceNamePrefix, err := digest.NewInstanceName(request.InstanceNamePrefix)
+	if err != nil {
+		return nil, util.StatusWrapfWithCode(err, codes.InvalidArgument, "Invalid instance name prefix %#v", request.InstanceNamePrefix)
+	}
+	authorizer := bq.configuration.SetTokenPoolCapacityAuthorizer
+	if authorizer == nil {
+		return nil, status.Error(codes.PermissionDenied, "Authorization: Changing token pool capacities is not enabled")
+	}
+	if err := auth.AuthorizeSingleInstanceName(ctx, authorizer, instanceNamePrefix); err != nil {
+		return nil, util.StatusWrap(err, "Authorization")
+	}
+
+	bq.enter(bq.clock.Now())
+	defer bq.leave()
+
+	p, ok := bq.tokenPools[tokenPoolKey{
+		instanceNamePrefix: instanceNamePrefix,
+		name:               request.Name,
+	}]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "No token pool named %#v exists for instance name prefix %#v", request.Name, instanceNamePrefix.String())
+	}
+	raised := request.Capacity > p.capacity
+	p.capacity = request.Capacity
+	p.capacityGauge.Set(float64(p.capacity))
+	if raised {
+		bq.dispatchParkedTasks(nil, false)
+	}
+	return &emptypb.Empty{}, nil
+}
+
+// admissionCapacity is the largest amount Execute() accepts for the
+// pool. Requests above the current capacity, but within the configured
+// one, are parked instead of rejected, so that a temporary reduction
+// through SetTokenPoolCapacity() does not fail builds.
+func (p *tokenPool) admissionCapacity() uint32 {
+	return max(p.capacity, p.configuredCapacity)
 }
 
 // resolveTokenRequirements looks up the pools named by an action's
@@ -208,9 +263,9 @@ func (bq *InMemoryBuildQueue) resolveTokenRequirements(instanceNamePrefix digest
 			inMemoryBuildQueueTokenPoolRejectionsTotal.WithLabelValues(instanceNamePrefix.String(), "UnknownPool").Inc()
 			return nil, status.Errorf(codes.FailedPrecondition, "No token pool named %#v exists for instance name prefix %#v", r.name, instanceNamePrefix.String())
 		}
-		if r.amount > p.capacity {
+		if capacity := p.admissionCapacity(); r.amount > capacity {
 			inMemoryBuildQueueTokenPoolRejectionsTotal.WithLabelValues(instanceNamePrefix.String(), "ExceedsCapacity").Inc()
-			return nil, status.Errorf(codes.FailedPrecondition, "Action requires %d tokens of pool %#v for instance name prefix %#v, which exceeds its capacity of %d", r.amount, r.name, instanceNamePrefix.String(), p.capacity)
+			return nil, status.Errorf(codes.FailedPrecondition, "Action requires %d tokens of pool %#v for instance name prefix %#v, which exceeds its capacity of %d", r.amount, r.name, instanceNamePrefix.String(), capacity)
 		}
 		requirements = append(requirements, tokenRequirement{
 			pool:   p,
@@ -242,6 +297,7 @@ func (bq *InMemoryBuildQueue) getTokenPoolStates() []*buildqueuestate.TokenPoolS
 			InstanceNamePrefix: p.key.instanceNamePrefix.String(),
 			Name:               p.key.name,
 			Capacity:           p.capacity,
+			ConfiguredCapacity: p.configuredCapacity,
 			InUse:              p.inUse,
 			BlockedTasksCount:  uint32(len(p.blocked)),
 		})

@@ -80,6 +80,15 @@ service BuildQueueState {
   // Remove an existent worker ID pattern that prevents workers from
   // receiving new tasks. This method is the inverse of AddDrain().
   rpc RemoveDrain(AddOrRemoveDrainRequest) returns (google.protobuf.Empty);
+
+  // Change the capacity of an existing token pool. Raising it lets
+  // parked tasks take tokens right away. Lowering it preempts nothing:
+  // tasks holding tokens keep them, and no task takes tokens until the
+  // number in use drops below the new capacity. Pools cannot be created
+  // or removed this way, and the change is lost when the scheduler
+  // restarts.
+  rpc SetTokenPoolCapacity(SetTokenPoolCapacityRequest)
+      returns (google.protobuf.Empty);
 }
 
 // Message types shared by multiple RPCs.
@@ -325,7 +334,8 @@ message TokenPoolState {
   // The name of the token.
   string name = 2;
 
-  // The configured number of tokens in the pool.
+  // The current number of tokens in the pool: the configured capacity,
+  // or the value last set through SetTokenPoolCapacity().
   uint32 capacity = 3;
 
   // The number of tokens held by tasks in the EXECUTING stage.
@@ -338,6 +348,10 @@ message TokenPoolState {
   // Always zero. Tokens are no longer set aside for tasks waiting for
   // a worker; the field remains for clients that still read it.
   uint32 reserved_count = 6 [deprecated = true];
+
+  // The capacity from the scheduler's configuration, which the pool
+  // had at startup.
+  uint32 configured_capacity = 7;
 }
 
 message InvocationChildState {
@@ -655,6 +669,22 @@ message AddOrRemoveDrainRequest {
   // The pattern of matching workers for which a drain needs to be added
   // or removed.
   map<string, string> worker_id_pattern = 2;
+}
+
+message SetTokenPoolCapacityRequest {
+  // The instance name prefix of the pool.
+  string instance_name_prefix = 1;
+
+  // The name of the token.
+  string name = 2;
+
+  // The new number of tokens in the pool. Zero is permitted. Unlike a
+  // configured capacity of zero, it parks actions requiring the token
+  // instead of rejecting them, as long as their amount does not exceed
+  // the configured capacity. A capacity above the configured one also
+  // admits larger requests; once it is lowered below their amount, such
+  // requests wait until it is raised again.
+  uint32 capacity = 3;
 }
 
 // A special message type that is used as an invocation ID to indicate

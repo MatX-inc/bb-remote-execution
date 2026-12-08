@@ -185,6 +185,13 @@ message ApplicationConfiguration {
   //
   // Recommended value: 20s, or unset to disable.
   google.protobuf.Duration token_pool_startup_grace_period = 101;
+
+  // Authorization requirements applied to the
+  // BuildQueueState.SetTokenPoolCapacity() method, keyed by the
+  // instance name prefix of the pool. When unset, all requests are
+  // denied.
+  buildbarn.configuration.auth.AuthorizerConfiguration
+      set_token_pool_capacity_authorizer = 103;
 }
 
 message TokenPoolConfiguration {

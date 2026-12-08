@@ -15,6 +15,7 @@ import (
 	"github.com/buildbarn/bb-remote-execution/pkg/scheduler"
 	"github.com/buildbarn/bb-remote-execution/pkg/scheduler/invocation"
 	"github.com/buildbarn/bb-remote-execution/pkg/scheduler/platform"
+	"github.com/buildbarn/bb-storage/pkg/auth"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
 	"github.com/buildbarn/bb-storage/pkg/clock"
 	"github.com/buildbarn/bb-storage/pkg/digest"
@@ -1460,9 +1461,9 @@ func TestInMemoryBuildQueueTokenPoolsBuildQueueState(t *testing.T) {
 	response, err := env.bq.ListPlatformQueues(env.ctx, &emptypb.Empty{})
 	require.NoError(t, err)
 	require.Len(t, response.TokenPools, 3)
-	testutil.RequireEqualProto(t, &buildqueuestate.TokenPoolState{InstanceNamePrefix: "main", Name: "apples", Capacity: 1, InUse: 1, BlockedTasksCount: 1}, response.TokenPools[0])
-	testutil.RequireEqualProto(t, &buildqueuestate.TokenPoolState{InstanceNamePrefix: "main", Name: "oranges", Capacity: 2, InUse: 1, BlockedTasksCount: 0}, response.TokenPools[1])
-	testutil.RequireEqualProto(t, &buildqueuestate.TokenPoolState{InstanceNamePrefix: "other", Name: "oranges", Capacity: 3, InUse: 0, BlockedTasksCount: 0}, response.TokenPools[2])
+	testutil.RequireEqualProto(t, &buildqueuestate.TokenPoolState{InstanceNamePrefix: "main", Name: "apples", Capacity: 1, ConfiguredCapacity: 1, InUse: 1, BlockedTasksCount: 1}, response.TokenPools[0])
+	testutil.RequireEqualProto(t, &buildqueuestate.TokenPoolState{InstanceNamePrefix: "main", Name: "oranges", Capacity: 2, ConfiguredCapacity: 2, InUse: 1, BlockedTasksCount: 0}, response.TokenPools[1])
+	testutil.RequireEqualProto(t, &buildqueuestate.TokenPoolState{InstanceNamePrefix: "other", Name: "oranges", Capacity: 3, ConfiguredCapacity: 3, InUse: 0, BlockedTasksCount: 0}, response.TokenPools[2])
 
 	o := env.operation(tokenOperationName(1))
 	require.Len(t, o.TokenRequirements, 2)
@@ -1494,4 +1495,206 @@ func TestInMemoryBuildQueueTokenPoolsBuildQueueState(t *testing.T) {
 	// while the digest is the client's.
 	executing := requireExecuting(t, env.synchronize("worker2", platformForTesting, 0, idleWorkerState()), tokenActionHash(3))
 	require.True(t, proto.Equal(platformForTesting, executing.Action.Platform))
+}
+
+func tokenCapacityConfiguration(authorizer auth.Authorizer) *scheduler.InMemoryBuildQueueConfiguration {
+	configuration := tokenBuildQueueConfigurationForTesting
+	configuration.SetTokenPoolCapacityAuthorizer = authorizer
+	return &configuration
+}
+
+func (env *tokenTestEnv) setCapacityUnderPrefix(instanceNamePrefix, name string, capacity uint32) error {
+	_, err := env.bq.SetTokenPoolCapacity(env.ctx, &buildqueuestate.SetTokenPoolCapacityRequest{
+		InstanceNamePrefix: instanceNamePrefix,
+		Name:               name,
+		Capacity:           capacity,
+	})
+	return err
+}
+
+func (env *tokenTestEnv) setCapacity(name string, capacity uint32) error {
+	return env.setCapacityUnderPrefix("main", name, capacity)
+}
+
+func (env *tokenTestEnv) requireCapacity(name string, capacity, configuredCapacity uint32) {
+	p := env.pool(name)
+	require.Equal(env.t, capacity, p.Capacity, "capacity of pool %s", name)
+	require.Equal(env.t, configuredCapacity, p.ConfiguredCapacity, "configured capacity of pool %s", name)
+}
+
+// SetTokenPoolCapacity() is denied unless an authorizer is configured,
+// is authorized by the pool's instance name prefix, and only changes
+// pools that exist.
+func TestInMemoryBuildQueueTokenPoolsSetCapacityAuthorizationAndValidation(t *testing.T) {
+	t.Run("NoAuthorizer", func(t *testing.T) {
+		env := newTokenTestEnv(t, &tokenBuildQueueConfigurationForTesting, time.Unix(1000, 0))
+		env.registerPool("oranges", 2)
+		testutil.RequireEqualStatus(t, status.Error(codes.PermissionDenied, "Authorization: Changing token pool capacities is not enabled"), env.setCapacity("oranges", 1))
+		env.requireCapacity("oranges", 2, 2)
+	})
+
+	t.Run("AuthorizedByPrefix", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(auth.NewStaticAuthorizer(func(i digest.InstanceName) bool {
+			return i.String() == "other"
+		})), time.Unix(1000, 0))
+		env.registerPool("oranges", 2)
+		require.NoError(t, env.bq.RegisterTokenPool(util.Must(digest.NewInstanceName("other")), "oranges", 3))
+
+		testutil.RequireEqualStatus(t, status.Error(codes.PermissionDenied, "Authorization: Permission denied"), env.setCapacity("oranges", 1))
+		env.requireCapacity("oranges", 2, 2)
+		require.NoError(t, env.setCapacityUnderPrefix("other", "oranges", 5))
+	})
+
+	t.Run("Validation", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), time.Unix(1000, 0))
+		env.registerPool("oranges", 2)
+
+		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "No token pool named \"pears\" exists for instance name prefix \"main\""), env.setCapacity("pears", 1))
+		testutil.RequireEqualStatus(t, status.Error(codes.NotFound, "No token pool named \"oranges\" exists for instance name prefix \"other\""), env.setCapacityUnderPrefix("other", "oranges", 1))
+		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Invalid instance name prefix \"//bad\": Instance name contains redundant slashes"), env.setCapacityUnderPrefix("//bad", "oranges", 1))
+		env.requireCapacity("oranges", 2, 2)
+	})
+}
+
+// Raising the capacity hands tokens to a parked task right away, waking
+// a worker that waits in Synchronize().
+func TestInMemoryBuildQueueTokenPoolsSetCapacityRaise(t *testing.T) {
+	// Idle workers block in Synchronize() instead of returning,
+	// as the harness only fires timers of the default interval.
+	configuration := tokenCapacityConfiguration(allowAllAuthorizer)
+	configuration.GetIdleWorkerSynchronizationInterval = func() time.Duration { return time.Minute }
+	env := newTokenTestEnv(t, configuration, time.Unix(1000, 0))
+	env.registerPool("oranges", 1)
+	env.registerPlatformQueue(platformForTesting, 0, []uint32{0})
+
+	stream1 := env.execute(&executeOptions{
+		hash:          tokenActionHash(1),
+		operationName: tokenOperationName(1),
+		tokens:        map[string]uint32{"oranges": 1},
+	})
+	requireExecuting(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()), tokenActionHash(1))
+	requireOperationStage(t, stream1, tokenOperationName(1), tokenActionHash(1), remoteexecution.ExecutionStage_EXECUTING)
+
+	env.advance(time.Second)
+	stream2 := env.execute(&executeOptions{
+		hash:          tokenActionHash(2),
+		operationName: tokenOperationName(2),
+		tokens:        map[string]uint32{"oranges": 1},
+	})
+	env.requirePool("oranges", 1, 1)
+
+	type synchronizeResult struct {
+		response *remoteworker.SynchronizeResponse
+		err      error
+	}
+	ctx, cancel := context.WithCancel(env.ctx)
+	defer cancel()
+	results := make(chan synchronizeResult, 1)
+	go func() {
+		response, err := env.bq.Synchronize(ctx, &remoteworker.SynchronizeRequest{
+			WorkerId:           tokenWorkerID("worker2"),
+			InstanceNamePrefix: "main",
+			Platform:           platformForTesting,
+			CurrentState:       idleWorkerState(),
+		})
+		results <- synchronizeResult{response: response, err: err}
+	}()
+	require.Eventually(t, func() bool {
+		response, err := env.bq.ListPlatformQueues(env.ctx, &emptypb.Empty{})
+		require.NoError(t, err)
+		return response.PlatformQueues[0].SizeClassQueues[0].RootInvocation.IdleSynchronizingWorkersCount == 1
+	}, 10*time.Second, time.Millisecond)
+
+	require.NoError(t, env.setCapacity("oranges", 2))
+	env.requireCapacity("oranges", 2, 1)
+	result := <-results
+	require.NoError(t, result.err)
+	requireExecuting(t, result.response, tokenActionHash(2))
+	requireOperationStage(t, stream2, tokenOperationName(2), tokenActionHash(2), remoteexecution.ExecutionStage_EXECUTING)
+	env.requirePool("oranges", 2, 0)
+}
+
+// Lowering the capacity below the number of tokens in use preempts
+// nothing. No task takes tokens until enough of them are released.
+func TestInMemoryBuildQueueTokenPoolsSetCapacityLowerBelowInUse(t *testing.T) {
+	env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), time.Unix(1000, 0))
+	env.registerPool("oranges", 2)
+	requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+	requireIdle(t, env.synchronize("worker2", platformForTesting, 0, idleWorkerState()))
+
+	streams := make([]remoteexecution.Execution_ExecuteClient, 0, 2)
+	for i, worker := range []string{"worker1", "worker2"} {
+		env.advance(time.Second)
+		streams = append(streams, env.execute(&executeOptions{
+			hash:          tokenActionHash(i),
+			operationName: tokenOperationName(i),
+			tokens:        map[string]uint32{"oranges": 1},
+		}))
+		requireExecuting(t, env.synchronize(worker, platformForTesting, 0, idleWorkerState()), tokenActionHash(i))
+		requireOperationStage(t, streams[i], tokenOperationName(i), tokenActionHash(i), remoteexecution.ExecutionStage_EXECUTING)
+	}
+
+	require.NoError(t, env.setCapacity("oranges", 1))
+	env.requireCapacity("oranges", 1, 2)
+	env.requirePool("oranges", 2, 0)
+
+	env.advance(time.Second)
+	stream3 := env.execute(&executeOptions{
+		hash:          tokenActionHash(3),
+		operationName: tokenOperationName(3),
+		tokens:        map[string]uint32{"oranges": 1},
+	})
+	env.requirePool("oranges", 2, 1)
+
+	// One token is released, but the pool is still full.
+	env.advance(time.Second)
+	requireIdle(t, env.synchronize("worker1", platformForTesting, 0, completedWorkerState(tokenActionHash(0), successfulExecuteResponse())))
+	requireOperationStage(t, streams[0], tokenOperationName(0), tokenActionHash(0), remoteexecution.ExecutionStage_COMPLETED)
+	env.requirePool("oranges", 1, 1)
+
+	env.advance(time.Second)
+	requireExecuting(t, env.synchronize("worker2", platformForTesting, 0, completedWorkerState(tokenActionHash(1), successfulExecuteResponse())), tokenActionHash(3))
+	requireOperationStage(t, streams[1], tokenOperationName(1), tokenActionHash(1), remoteexecution.ExecutionStage_COMPLETED)
+	requireOperationStage(t, stream3, tokenOperationName(3), tokenActionHash(3), remoteexecution.ExecutionStage_EXECUTING)
+	env.requirePool("oranges", 1, 0)
+}
+
+// Execute() admits requests up to the larger of the current and the
+// configured capacity, so that lowering the capacity, even to zero,
+// parks requests instead of failing them.
+func TestInMemoryBuildQueueTokenPoolsSetCapacityAdmission(t *testing.T) {
+	env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), time.Unix(1000, 0))
+	env.registerPool("oranges", 2)
+	requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+
+	require.NoError(t, env.setCapacity("oranges", 0))
+	stream1 := env.execute(&executeOptions{
+		hash:          tokenActionHash(1),
+		operationName: tokenOperationName(1),
+		tokens:        map[string]uint32{"oranges": 2},
+	})
+	env.requirePool("oranges", 0, 1)
+	requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+
+	err := env.executeExpectingError(&executeOptions{
+		hash:              tokenActionHash(2),
+		tokens:            map[string]uint32{"oranges": 3},
+		selectorAbandoned: true,
+	})
+	testutil.RequireEqualStatus(t, status.Error(codes.FailedPrecondition, "Action requires 3 tokens of pool \"oranges\" for instance name prefix \"main\", which exceeds its capacity of 2"), err)
+
+	// Raising the capacity above the configured one also raises
+	// the largest request that is admitted.
+	require.NoError(t, env.setCapacity("oranges", 4))
+	requireExecuting(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()), tokenActionHash(1))
+	requireOperationStage(t, stream1, tokenOperationName(1), tokenActionHash(1), remoteexecution.ExecutionStage_EXECUTING)
+	env.requirePool("oranges", 2, 0)
+
+	env.advance(time.Second)
+	env.execute(&executeOptions{
+		hash:          tokenActionHash(3),
+		operationName: tokenOperationName(3),
+		tokens:        map[string]uint32{"oranges": 3},
+	})
+	env.requirePool("oranges", 2, 1)
 }
