@@ -16,6 +16,7 @@ import (
 	"github.com/buildbarn/bb-remote-execution/pkg/scheduler"
 	"github.com/buildbarn/bb-remote-execution/pkg/scheduler/initialsizeclass"
 	"github.com/buildbarn/bb-remote-execution/pkg/scheduler/routing"
+	"github.com/buildbarn/bb-storage/pkg/auth"
 	auth_configuration "github.com/buildbarn/bb-storage/pkg/auth/configuration"
 	blobstore_configuration "github.com/buildbarn/bb-storage/pkg/blobstore/configuration"
 	"github.com/buildbarn/bb-storage/pkg/capabilities"
@@ -134,6 +135,13 @@ func main() {
 			}
 			tokenPoolStartupGracePeriod = d.AsDuration()
 		}
+		var setTokenPoolCapacityAuthorizer auth.Authorizer
+		if c := configuration.SetTokenPoolCapacityAuthorizer; c != nil {
+			setTokenPoolCapacityAuthorizer, err = authorizerFactory.NewAuthorizerFromConfiguration(c, dependenciesGroup, grpcClientFactory)
+			if err != nil {
+				return util.StatusWrap(err, "Failed to create set token pool capacity authorizer")
+			}
+		}
 
 		// Create in-memory build queue.
 		// TODO: Make timeouts configurable.
@@ -156,6 +164,7 @@ func main() {
 				WorkerTaskRetryCount:                9,
 				WorkerWithNoSynchronizationsTimeout: time.Minute,
 				TokenPoolStartupGracePeriod:         tokenPoolStartupGracePeriod,
+				SetTokenPoolCapacityAuthorizer:      setTokenPoolCapacityAuthorizer,
 			},
 			int(configuration.MaximumMessageSizeBytes),
 			actionRouter,

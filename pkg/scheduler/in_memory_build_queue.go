@@ -255,6 +255,11 @@ type InMemoryBuildQueueConfiguration struct {
 	// about, until they resynchronize and are told to go idle.
 	// Zero disables the grace period.
 	TokenPoolStartupGracePeriod time.Duration
+
+	// SetTokenPoolCapacityAuthorizer guards SetTokenPoolCapacity()
+	// for the instance name prefix of the pool. Nil denies all
+	// requests.
+	SetTokenPoolCapacityAuthorizer auth.Authorizer
 }
 
 // InMemoryBuildQueue implements a BuildQueue that can distribute

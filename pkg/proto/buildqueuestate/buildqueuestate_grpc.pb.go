@@ -31,6 +31,7 @@ const (
 	BuildQueueState_ListDrains_FullMethodName             = "/buildbarn.buildqueuestate.BuildQueueState/ListDrains"
 	BuildQueueState_AddDrain_FullMethodName               = "/buildbarn.buildqueuestate.BuildQueueState/AddDrain"
 	BuildQueueState_RemoveDrain_FullMethodName            = "/buildbarn.buildqueuestate.BuildQueueState/RemoveDrain"
+	BuildQueueState_SetTokenPoolCapacity_FullMethodName   = "/buildbarn.buildqueuestate.BuildQueueState/SetTokenPoolCapacity"
 )
 
 // BuildQueueStateClient is the client API for BuildQueueState service.
@@ -48,6 +49,7 @@ type BuildQueueStateClient interface {
 	ListDrains(ctx context.Context, in *ListDrainsRequest, opts ...grpc.CallOption) (*ListDrainsResponse, error)
 	AddDrain(ctx context.Context, in *AddOrRemoveDrainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	RemoveDrain(ctx context.Context, in *AddOrRemoveDrainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	SetTokenPoolCapacity(ctx context.Context, in *SetTokenPoolCapacityRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
 type buildQueueStateClient struct {
@@ -168,6 +170,16 @@ func (c *buildQueueStateClient) RemoveDrain(ctx context.Context, in *AddOrRemove
 	return out, nil
 }
 
+func (c *buildQueueStateClient) SetTokenPoolCapacity(ctx context.Context, in *SetTokenPoolCapacityRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, BuildQueueState_SetTokenPoolCapacity_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BuildQueueStateServer is the server API for BuildQueueState service.
 // All implementations should embed UnimplementedBuildQueueStateServer
 // for forward compatibility.
@@ -183,6 +195,7 @@ type BuildQueueStateServer interface {
 	ListDrains(context.Context, *ListDrainsRequest) (*ListDrainsResponse, error)
 	AddDrain(context.Context, *AddOrRemoveDrainRequest) (*emptypb.Empty, error)
 	RemoveDrain(context.Context, *AddOrRemoveDrainRequest) (*emptypb.Empty, error)
+	SetTokenPoolCapacity(context.Context, *SetTokenPoolCapacityRequest) (*emptypb.Empty, error)
 }
 
 // UnimplementedBuildQueueStateServer should be embedded to have
@@ -224,6 +237,9 @@ func (UnimplementedBuildQueueStateServer) AddDrain(context.Context, *AddOrRemove
 }
 func (UnimplementedBuildQueueStateServer) RemoveDrain(context.Context, *AddOrRemoveDrainRequest) (*emptypb.Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RemoveDrain not implemented")
+}
+func (UnimplementedBuildQueueStateServer) SetTokenPoolCapacity(context.Context, *SetTokenPoolCapacityRequest) (*emptypb.Empty, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetTokenPoolCapacity not implemented")
 }
 func (UnimplementedBuildQueueStateServer) testEmbeddedByValue() {}
 
@@ -443,6 +459,24 @@ func _BuildQueueState_RemoveDrain_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuildQueueState_SetTokenPoolCapacity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetTokenPoolCapacityRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuildQueueStateServer).SetTokenPoolCapacity(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuildQueueState_SetTokenPoolCapacity_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuildQueueStateServer).SetTokenPoolCapacity(ctx, req.(*SetTokenPoolCapacityRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // BuildQueueState_ServiceDesc is the grpc.ServiceDesc for BuildQueueState service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -493,6 +527,10 @@ var BuildQueueState_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RemoveDrain",
 			Handler:    _BuildQueueState_RemoveDrain_Handler,
+		},
+		{
+			MethodName: "SetTokenPoolCapacity",
+			Handler:    _BuildQueueState_SetTokenPoolCapacity_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
