@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
@@ -1697,4 +1698,210 @@ func TestInMemoryBuildQueueTokenPoolsSetCapacityAdmission(t *testing.T) {
 		tokens:        map[string]uint32{"oranges": 3},
 	})
 	env.requirePool("oranges", 2, 1)
+}
+
+func (env *tokenTestEnv) setCapacityWithLease(name string, capacity uint32, lease *durationpb.Duration) error {
+	_, err := env.bq.SetTokenPoolCapacity(env.ctx, &buildqueuestate.SetTokenPoolCapacityRequest{
+		InstanceNamePrefix: "main",
+		Name:               name,
+		Capacity:           capacity,
+		Lease:              lease,
+	})
+	return err
+}
+
+// requireExpiry checks when the pool's capacity reverts, or that it
+// does not when expiresAt is zero.
+func (env *tokenTestEnv) requireExpiry(name string, expiresAt time.Time) {
+	p := env.pool(name)
+	if expiresAt.IsZero() {
+		require.Nil(env.t, p.CapacityExpiresAt, "expiry of pool %s", name)
+		return
+	}
+	require.NotNil(env.t, p.CapacityExpiresAt, "expiry of pool %s", name)
+	require.Equal(env.t, expiresAt, p.CapacityExpiresAt.AsTime(), "expiry of pool %s", name)
+}
+
+// A capacity set with a lease reverts to the configured capacity once
+// the lease runs out, unless it is set again before then.
+func TestInMemoryBuildQueueTokenPoolsSetCapacityLease(t *testing.T) {
+	start := time.Unix(1000, 0).UTC()
+
+	t.Run("Validation", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 2)
+		testutil.RequireEqualStatus(t, status.Error(codes.InvalidArgument, "Lease -1s is negative"), env.setCapacityWithLease("oranges", 5, durationpb.New(-time.Second)))
+		err := env.setCapacityWithLease("oranges", 5, &durationpb.Duration{Seconds: 1, Nanos: -1})
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		env.requireCapacity("oranges", 2, 2)
+		env.requireExpiry("oranges", time.Time{})
+	})
+
+	t.Run("Expires", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 2)
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(time.Minute)))
+		env.requireCapacity("oranges", 5, 2)
+		env.requireExpiry("oranges", start.Add(time.Minute))
+
+		env.advance(time.Minute - time.Second)
+		env.requireCapacity("oranges", 5, 2)
+		env.advance(time.Second)
+		env.requireCapacity("oranges", 2, 2)
+		env.requireExpiry("oranges", time.Time{})
+	})
+
+	t.Run("RenewalPostpones", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 2)
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(time.Minute)))
+		env.advance(50 * time.Second)
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(time.Minute)))
+		env.requireExpiry("oranges", start.Add(110*time.Second))
+
+		env.advance(20 * time.Second)
+		env.requireCapacity("oranges", 5, 2)
+		env.advance(40 * time.Second)
+		env.requireCapacity("oranges", 2, 2)
+	})
+
+	t.Run("SetWithoutLeaseClearsIt", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 2)
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(time.Minute)))
+		require.NoError(t, env.setCapacity("oranges", 4))
+		env.requireExpiry("oranges", time.Time{})
+		env.advance(time.Hour)
+		env.requireCapacity("oranges", 4, 2)
+	})
+
+	t.Run("ZeroLeaseNeverExpires", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 2)
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(0)))
+		env.requireExpiry("oranges", time.Time{})
+		env.advance(time.Hour)
+		env.requireCapacity("oranges", 5, 2)
+	})
+
+	// A lowered capacity that runs out raises the pool back, and
+	// parked tasks take the tokens.
+	t.Run("ExpiryFromBelowDispatches", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 1)
+		requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+
+		// Leases here stay well under WorkerWithNoSynchronizationsTimeout,
+		// so that no worker is removed while the test waits.
+		require.NoError(t, env.setCapacityWithLease("oranges", 0, durationpb.New(10*time.Second)))
+		stream1 := env.execute(&executeOptions{
+			hash:          tokenActionHash(1),
+			operationName: tokenOperationName(1),
+			tokens:        map[string]uint32{"oranges": 1},
+		})
+		env.requirePool("oranges", 0, 1)
+		requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+
+		env.advance(10 * time.Second)
+		requireExecuting(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()), tokenActionHash(1))
+		requireOperationStage(t, stream1, tokenOperationName(1), tokenActionHash(1), remoteexecution.ExecutionStage_EXECUTING)
+		env.requireCapacity("oranges", 1, 1)
+		env.requirePool("oranges", 1, 0)
+	})
+
+	// A raised capacity that runs out while more tokens are in use
+	// than the configured capacity preempts nothing. No task takes
+	// tokens until enough of them are released.
+	t.Run("ExpiryBelowInUsePreemptsNothing", func(t *testing.T) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 1)
+		requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+		requireIdle(t, env.synchronize("worker2", platformForTesting, 0, idleWorkerState()))
+
+		require.NoError(t, env.setCapacityWithLease("oranges", 2, durationpb.New(10*time.Second)))
+		for i, worker := range []string{"worker1", "worker2"} {
+			env.advance(time.Second)
+			stream := env.execute(&executeOptions{
+				hash:          tokenActionHash(i),
+				operationName: tokenOperationName(i),
+				tokens:        map[string]uint32{"oranges": 1},
+			})
+			requireExecuting(t, env.synchronize(worker, platformForTesting, 0, idleWorkerState()), tokenActionHash(i))
+			requireOperationStage(t, stream, tokenOperationName(i), tokenActionHash(i), remoteexecution.ExecutionStage_EXECUTING)
+		}
+
+		env.advance(10 * time.Second)
+		env.requireCapacity("oranges", 1, 1)
+		env.requirePool("oranges", 2, 0)
+
+		stream3 := env.execute(&executeOptions{
+			hash:          tokenActionHash(3),
+			operationName: tokenOperationName(3),
+			tokens:        map[string]uint32{"oranges": 1},
+		})
+		env.requirePool("oranges", 2, 1)
+
+		env.advance(time.Second)
+		requireIdle(t, env.synchronize("worker1", platformForTesting, 0, completedWorkerState(tokenActionHash(0), successfulExecuteResponse())))
+		env.requirePool("oranges", 1, 1)
+		env.advance(time.Second)
+		requireExecuting(t, env.synchronize("worker2", platformForTesting, 0, completedWorkerState(tokenActionHash(1), successfulExecuteResponse())), tokenActionHash(3))
+		requireOperationStage(t, stream3, tokenOperationName(3), tokenActionHash(3), remoteexecution.ExecutionStage_EXECUTING)
+		env.requirePool("oranges", 1, 0)
+	})
+
+	// Pool configured at 2, leased at 5. One task holds a token on
+	// worker1 and a second one, needing 5, waits for it.
+	startAboveConfigured := func(t *testing.T) (*tokenTestEnv, remoteexecution.Execution_ExecuteClient) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 2)
+		requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(10*time.Second)))
+		stream1 := env.execute(&executeOptions{
+			hash:          tokenActionHash(1),
+			operationName: tokenOperationName(1),
+			tokens:        map[string]uint32{"oranges": 1},
+		})
+		requireExecuting(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()), tokenActionHash(1))
+		requireOperationStage(t, stream1, tokenOperationName(1), tokenActionHash(1), remoteexecution.ExecutionStage_EXECUTING)
+		stream2 := env.execute(&executeOptions{
+			hash:          tokenActionHash(2),
+			operationName: tokenOperationName(2),
+			tokens:        map[string]uint32{"oranges": 5},
+		})
+		return env, stream2
+	}
+
+	// A task admitted above the configured capacity would never fit
+	// once the lease runs out, so it fails as Execute() would fail it.
+	t.Run("ExpiryFailsTasksAboveAdmission", func(t *testing.T) {
+		env, stream2 := startAboveConfigured(t)
+		env.advance(10 * time.Second)
+		env.requireCapacity("oranges", 2, 2)
+		response := requireOperationStage(t, stream2, tokenOperationName(2), tokenActionHash(2), remoteexecution.ExecutionStage_COMPLETED)
+		testutil.RequireEqualStatus(t, status.Error(codes.FailedPrecondition, "Action requires 5 tokens of pool \"oranges\" for instance name prefix \"main\", which exceeds its capacity of 2"), status.ErrorProto(response.Status))
+		env.requirePool("oranges", 1, 0)
+	})
+
+	t.Run("CutFailsTasksAboveAdmission", func(t *testing.T) {
+		env, stream2 := startAboveConfigured(t)
+		require.NoError(t, env.setCapacity("oranges", 3))
+		response := requireOperationStage(t, stream2, tokenOperationName(2), tokenActionHash(2), remoteexecution.ExecutionStage_COMPLETED)
+		testutil.RequireEqualStatus(t, status.Error(codes.FailedPrecondition, "Action requires 5 tokens of pool \"oranges\" for instance name prefix \"main\", which exceeds its capacity of 3"), status.ErrorProto(response.Status))
+		env.requireExpiry("oranges", time.Time{})
+	})
+
+	// A renewal that arrives after the lease ran out replaces it
+	// without first reverting the pool.
+	t.Run("LateRenewalKeepsTheCapacity", func(t *testing.T) {
+		env, stream2 := startAboveConfigured(t)
+		env.advance(11 * time.Second)
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(10*time.Second)))
+		env.requireCapacity("oranges", 5, 2)
+		env.requireExpiry("oranges", start.Add(21*time.Second))
+
+		requireExecuting(t, env.synchronize("worker1", platformForTesting, 0, completedWorkerState(tokenActionHash(1), successfulExecuteResponse())), tokenActionHash(2))
+		requireOperationStage(t, stream2, tokenOperationName(2), tokenActionHash(2), remoteexecution.ExecutionStage_EXECUTING)
+		env.requirePool("oranges", 5, 0)
+	})
 }
