@@ -385,6 +385,7 @@ func NewInMemoryBuildQueue(contentAddressableStorage blobstore.BlobAccess, clock
 		prometheus.MustRegister(inMemoryBuildQueueTokenPoolInUse)
 		prometheus.MustRegister(inMemoryBuildQueueTokenPoolBlockedTasks)
 		prometheus.MustRegister(inMemoryBuildQueueTokenPoolRejectionsTotal)
+		prometheus.MustRegister(inMemoryBuildQueueTokenPoolCapacityExpirationsTotal)
 	})
 
 	now := clock.Now()

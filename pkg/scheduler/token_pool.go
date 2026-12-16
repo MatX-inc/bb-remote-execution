@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-remote-execution/pkg/proto/buildqueuestate"
@@ -66,6 +67,15 @@ var (
 		},
 		[]string{"instance_name_prefix", "reason"},
 	)
+	inMemoryBuildQueueTokenPoolCapacityExpirationsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "buildbarn",
+			Subsystem: "builder",
+			Name:      "in_memory_build_queue_token_pool_capacity_expirations_total",
+			Help:      "Number of times a capacity set through SetTokenPoolCapacity() with a lease reverted to the configured capacity, because it was not set again before the lease ran out.",
+		},
+		[]string{"instance_name_prefix", "token"},
+	)
 )
 
 // tokenPoolKey identifies a token pool. Pools are shared by all
@@ -86,6 +96,10 @@ type tokenPool struct {
 	// until enough are released.
 	capacity           uint32
 	configuredCapacity uint32
+	// leaseCleanupKey is active while a capacity set with a lease
+	// is pending; its cleanup reverts the capacity to
+	// configuredCapacity.
+	leaseCleanupKey cleanupKey
 
 	// Invariant: inUse equals the sum of the amounts over all tasks
 	// that require this pool and have a current worker. It is only
@@ -100,9 +114,10 @@ type tokenPool struct {
 	// take tokens.
 	blocked []*task
 
-	capacityGauge     prometheus.Gauge
-	inUseGauge        prometheus.Gauge
-	blockedTasksGauge prometheus.Gauge
+	capacityGauge      prometheus.Gauge
+	inUseGauge         prometheus.Gauge
+	blockedTasksGauge  prometheus.Gauge
+	expirationsCounter prometheus.Counter
 }
 
 // tokenRequirement is a task's demand on a single pool.
@@ -194,6 +209,7 @@ func (bq *InMemoryBuildQueue) RegisterTokenPool(instanceNamePrefix digest.Instan
 		capacityGauge:      inMemoryBuildQueueTokenPoolCapacity.WithLabelValues(labels...),
 		inUseGauge:         inMemoryBuildQueueTokenPoolInUse.WithLabelValues(labels...),
 		blockedTasksGauge:  inMemoryBuildQueueTokenPoolBlockedTasks.WithLabelValues(labels...),
+		expirationsCounter: inMemoryBuildQueueTokenPoolCapacityExpirationsTotal.WithLabelValues(labels...),
 	}
 	p.capacityGauge.Set(float64(capacity))
 	p.inUseGauge.Set(0)
@@ -205,11 +221,23 @@ func (bq *InMemoryBuildQueue) RegisterTokenPool(instanceNamePrefix digest.Instan
 // SetTokenPoolCapacity changes the capacity of an existing token pool
 // without restarting the scheduler. Pools cannot be created or removed
 // this way. The change is not persisted: a restarted scheduler uses
-// the configured capacity again.
+// the configured capacity again. With a lease, the pool also reverts
+// to the configured capacity once the lease runs out, unless the
+// capacity is set again before then.
 func (bq *InMemoryBuildQueue) SetTokenPoolCapacity(ctx context.Context, request *buildqueuestate.SetTokenPoolCapacityRequest) (*emptypb.Empty, error) {
 	instanceNamePrefix, err := digest.NewInstanceName(request.InstanceNamePrefix)
 	if err != nil {
 		return nil, util.StatusWrapfWithCode(err, codes.InvalidArgument, "Invalid instance name prefix %#v", request.InstanceNamePrefix)
+	}
+	var lease time.Duration
+	if request.Lease != nil {
+		if err := request.Lease.CheckValid(); err != nil {
+			return nil, util.StatusWrapWithCode(err, codes.InvalidArgument, "Invalid lease")
+		}
+		lease = request.Lease.AsDuration()
+		if lease < 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "Lease %s is negative", lease)
+		}
 	}
 	authorizer := bq.configuration.SetTokenPoolCapacityAuthorizer
 	if authorizer == nil {
@@ -229,13 +257,28 @@ func (bq *InMemoryBuildQueue) SetTokenPoolCapacity(ctx context.Context, request 
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "No token pool named %#v exists for instance name prefix %#v", request.Name, instanceNamePrefix.String())
 	}
-	raised := request.Capacity > p.capacity
-	p.capacity = request.Capacity
+	if p.leaseCleanupKey.isActive() {
+		bq.cleanupQueue.remove(p.leaseCleanupKey)
+	}
+	if lease > 0 {
+		bq.cleanupQueue.add(&p.leaseCleanupKey, bq.now.Add(lease), func() {
+			p.expirationsCounter.Inc()
+			bq.setTokenPoolCapacity(p, p.configuredCapacity)
+		})
+	}
+	bq.setTokenPoolCapacity(p, request.Capacity)
+	return &emptypb.Empty{}, nil
+}
+
+// setTokenPoolCapacity changes a pool's capacity. Raising it lets
+// parked tasks take tokens right away. Lowering it preempts nothing.
+func (bq *InMemoryBuildQueue) setTokenPoolCapacity(p *tokenPool, capacity uint32) {
+	raised := capacity > p.capacity
+	p.capacity = capacity
 	p.capacityGauge.Set(float64(p.capacity))
 	if raised {
 		bq.dispatchParkedTasks(nil, false)
 	}
-	return &emptypb.Empty{}, nil
 }
 
 // admissionCapacity is the largest amount Execute() accepts for the
@@ -300,6 +343,7 @@ func (bq *InMemoryBuildQueue) getTokenPoolStates() []*buildqueuestate.TokenPoolS
 			ConfiguredCapacity: p.configuredCapacity,
 			InUse:              p.inUse,
 			BlockedTasksCount:  uint32(len(p.blocked)),
+			CapacityExpiresAt:  bq.cleanupQueue.getTimestamp(p.leaseCleanupKey),
 		})
 	}
 	return states

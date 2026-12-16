@@ -352,6 +352,11 @@ message TokenPoolState {
   // The capacity from the scheduler's configuration, which the pool
   // had at startup.
   uint32 configured_capacity = 7;
+
+  // When the capacity last set through SetTokenPoolCapacity() with a
+  // lease reverts to the configured capacity. Unset when no lease is
+  // pending.
+  google.protobuf.Timestamp capacity_expires_at = 8;
 }
 
 message InvocationChildState {
@@ -685,6 +690,13 @@ message SetTokenPoolCapacityRequest {
   // admits larger requests; once it is lowered below their amount, such
   // requests wait until it is raised again.
   uint32 capacity = 3;
+
+  // How long the capacity holds before the pool reverts to its
+  // configured capacity, unless it is set again in the meantime. This
+  // lets a client that adjusts capacities continually renew them, so
+  // that they do not outlive the client. Unset or zero keeps the
+  // capacity until it is set again or the scheduler restarts.
+  google.protobuf.Duration lease = 4;
 }
 
 // A special message type that is used as an invocation ID to indicate
