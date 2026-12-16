@@ -247,18 +247,22 @@ func (bq *InMemoryBuildQueue) SetTokenPoolCapacity(ctx context.Context, request 
 		return nil, util.StatusWrap(err, "Authorization")
 	}
 
-	bq.enter(bq.clock.Now())
+	bq.lock.Lock()
 	defer bq.leave()
 
+	// The pool's lease is replaced before due cleanups run, so that a
+	// renewal arriving after its lease ran out does not first revert
+	// the pool and hand tokens to parked tasks.
 	p, ok := bq.tokenPools[tokenPoolKey{
 		instanceNamePrefix: instanceNamePrefix,
 		name:               request.Name,
 	}]
+	if ok && p.leaseCleanupKey.isActive() {
+		bq.cleanupQueue.remove(p.leaseCleanupKey)
+	}
+	bq.advance(bq.clock.Now())
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "No token pool named %#v exists for instance name prefix %#v", request.Name, instanceNamePrefix.String())
-	}
-	if p.leaseCleanupKey.isActive() {
-		bq.cleanupQueue.remove(p.leaseCleanupKey)
 	}
 	if lease > 0 {
 		bq.cleanupQueue.add(&p.leaseCleanupKey, bq.now.Add(lease), func() {
@@ -271,13 +275,52 @@ func (bq *InMemoryBuildQueue) SetTokenPoolCapacity(ctx context.Context, request 
 }
 
 // setTokenPoolCapacity changes a pool's capacity. Raising it lets
-// parked tasks take tokens right away. Lowering it preempts nothing.
+// parked tasks take tokens right away. Lowering it preempts nothing,
+// but fails queued tasks that need more tokens than Execute() now
+// admits, as they could otherwise wait forever.
 func (bq *InMemoryBuildQueue) setTokenPoolCapacity(p *tokenPool, capacity uint32) {
+	previousAdmission := p.admissionCapacity()
 	raised := capacity > p.capacity
 	p.capacity = capacity
 	p.capacityGauge.Set(float64(p.capacity))
+	if admission := p.admissionCapacity(); admission < previousAdmission {
+		bq.failTasksAboveAdmission(p, admission)
+	}
 	if raised {
 		bq.dispatchParkedTasks(nil, false)
+	}
+}
+
+// failTasksAboveAdmission completes every task in the QUEUED stage
+// that requires more tokens of the pool than its admission capacity,
+// with the error Execute() returns for such a request.
+func (bq *InMemoryBuildQueue) failTasksAboveAdmission(p *tokenPool, admission uint32) {
+	names := make([]string, 0, len(bq.operationsNameMap))
+	for name := range bq.operationsNameMap {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var tasks []*task
+	var amounts []uint32
+	for _, name := range names {
+		t := bq.operationsNameMap[name].task
+		if t.getStage() != remoteexecution.ExecutionStage_QUEUED || slices.Contains(tasks, t) {
+			continue
+		}
+		for _, r := range t.tokenRequirements {
+			if r.pool == p && r.amount > admission {
+				tasks = append(tasks, t)
+				amounts = append(amounts, r.amount)
+				break
+			}
+		}
+	}
+	instanceNamePrefix := p.key.instanceNamePrefix.String()
+	for i, t := range tasks {
+		inMemoryBuildQueueTokenPoolRejectionsTotal.WithLabelValues(instanceNamePrefix, "ExceedsCapacity").Inc()
+		t.complete(bq, &remoteexecution.ExecuteResponse{
+			Status: status.Newf(codes.FailedPrecondition, "Action requires %d tokens of pool %#v for instance name prefix %#v, which exceeds its capacity of %d", amounts[i], p.key.name, instanceNamePrefix, admission).Proto(),
+		}, false)
 	}
 }
 

@@ -1382,6 +1382,12 @@ func (bq *InMemoryBuildQueue) getCurrentTime() *timestamppb.Timestamp {
 // cleanup tasks that should be executed prior to mutating its state.
 func (bq *InMemoryBuildQueue) enter(t time.Time) {
 	bq.lock.Lock()
+	bq.advance(t)
+}
+
+// advance moves the current time forward and runs the cleanups that
+// are due. The caller holds the lock.
+func (bq *InMemoryBuildQueue) advance(t time.Time) {
 	if t.After(bq.now) {
 		bq.now = t
 		bq.cleanupQueue.run(bq.now)

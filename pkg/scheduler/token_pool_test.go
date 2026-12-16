@@ -1849,4 +1849,59 @@ func TestInMemoryBuildQueueTokenPoolsSetCapacityLease(t *testing.T) {
 		requireOperationStage(t, stream3, tokenOperationName(3), tokenActionHash(3), remoteexecution.ExecutionStage_EXECUTING)
 		env.requirePool("oranges", 1, 0)
 	})
+
+	// Pool configured at 2, leased at 5. One task holds a token on
+	// worker1 and a second one, needing 5, waits for it.
+	startAboveConfigured := func(t *testing.T) (*tokenTestEnv, remoteexecution.Execution_ExecuteClient) {
+		env := newTokenTestEnv(t, tokenCapacityConfiguration(allowAllAuthorizer), start)
+		env.registerPool("oranges", 2)
+		requireIdle(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()))
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(10*time.Second)))
+		stream1 := env.execute(&executeOptions{
+			hash:          tokenActionHash(1),
+			operationName: tokenOperationName(1),
+			tokens:        map[string]uint32{"oranges": 1},
+		})
+		requireExecuting(t, env.synchronize("worker1", platformForTesting, 0, idleWorkerState()), tokenActionHash(1))
+		requireOperationStage(t, stream1, tokenOperationName(1), tokenActionHash(1), remoteexecution.ExecutionStage_EXECUTING)
+		stream2 := env.execute(&executeOptions{
+			hash:          tokenActionHash(2),
+			operationName: tokenOperationName(2),
+			tokens:        map[string]uint32{"oranges": 5},
+		})
+		return env, stream2
+	}
+
+	// A task admitted above the configured capacity would never fit
+	// once the lease runs out, so it fails as Execute() would fail it.
+	t.Run("ExpiryFailsTasksAboveAdmission", func(t *testing.T) {
+		env, stream2 := startAboveConfigured(t)
+		env.advance(10 * time.Second)
+		env.requireCapacity("oranges", 2, 2)
+		response := requireOperationStage(t, stream2, tokenOperationName(2), tokenActionHash(2), remoteexecution.ExecutionStage_COMPLETED)
+		testutil.RequireEqualStatus(t, status.Error(codes.FailedPrecondition, "Action requires 5 tokens of pool \"oranges\" for instance name prefix \"main\", which exceeds its capacity of 2"), status.ErrorProto(response.Status))
+		env.requirePool("oranges", 1, 0)
+	})
+
+	t.Run("CutFailsTasksAboveAdmission", func(t *testing.T) {
+		env, stream2 := startAboveConfigured(t)
+		require.NoError(t, env.setCapacity("oranges", 3))
+		response := requireOperationStage(t, stream2, tokenOperationName(2), tokenActionHash(2), remoteexecution.ExecutionStage_COMPLETED)
+		testutil.RequireEqualStatus(t, status.Error(codes.FailedPrecondition, "Action requires 5 tokens of pool \"oranges\" for instance name prefix \"main\", which exceeds its capacity of 3"), status.ErrorProto(response.Status))
+		env.requireExpiry("oranges", time.Time{})
+	})
+
+	// A renewal that arrives after the lease ran out replaces it
+	// without first reverting the pool.
+	t.Run("LateRenewalKeepsTheCapacity", func(t *testing.T) {
+		env, stream2 := startAboveConfigured(t)
+		env.advance(11 * time.Second)
+		require.NoError(t, env.setCapacityWithLease("oranges", 5, durationpb.New(10*time.Second)))
+		env.requireCapacity("oranges", 5, 2)
+		env.requireExpiry("oranges", start.Add(21*time.Second))
+
+		requireExecuting(t, env.synchronize("worker1", platformForTesting, 0, completedWorkerState(tokenActionHash(1), successfulExecuteResponse())), tokenActionHash(2))
+		requireOperationStage(t, stream2, tokenOperationName(2), tokenActionHash(2), remoteexecution.ExecutionStage_EXECUTING)
+		env.requirePool("oranges", 5, 0)
+	})
 }
